@@ -1,0 +1,942 @@
+=== NANOSHELL BRIDGE PATCH v1.4.1 (mỗi SEARCH/REPLACE nằm riêng 1 khối FILE) ===
+MỤC TIÊU: Ghép cả HAI cơ chế cầu nối vào NanoShell, bật/tắt trong Cài đặt,
+tiêm SÂU vào mọi frame (kể cả iframe AI khác nguồn), mở khóa <app_cmd> liên tục.
+ĐỊNH DẠNG: DroidForge offline patch (mỗi khối có dòng FILE, mỗi mục dùng cặp SEARCH/REPLACE).
+ÁP DỤNG LÊN: imported_project_export.txt (đã gồm diff 1.3.0: probe + fix allowedOriginRules).
+THAM CHIẾU CƠ CHẾ CŨ: j2me-studio-1.9.2.zip -> StudioBrowserActivity.java:577-587, 592-598, 717-765.
+
+------------------------------------------------------------
+0. BẢN ĐỒ CẦU NỐI SAU KHI ÁP PATCH (để dễ update lần sau)
+------------------------------------------------------------
+| Thành phần                     | Cách cũ 1.9.2 (Legacy)                     | Chính thống (J2MEPort)                  | Công tắc Settings |
+|-------------------------------|--------------------------------------------|-----------------------------------------|-------------------|
+| Tiêm SDK vào frame            | addDocumentStartJavaScript("*")            | addDocumentStartJavaScript(originRules)  | perm_bridge_deep  |
+| Đối tượng JS trong frame      | addJavascriptInterface("J2MEStudio")       | window.J2MEPort (Chromium gắn)          | perm_bridge_legacy / perm_bridge_official |
+| Trang -> App                  | J2MEStudio.call() đồng bộ / /api/* / bridge.html | J2MEPort.postMessage({type:"req"}) bất đồng bộ | perm_virtual_api / perm_bridge_html |
+| App -> Trang / iframe         | evaluateJavascript + dispatchEvent iframe  | JavaScriptReplyProxy.postMessage         | tự theo 2 kênh trên |
+| Mở khóa lệnh AI              | one-shot 1 lượt [APP_RESULT]               | one-shot 1 lượt [APP_RESULT]             | perm_persistent_unlock (MỚI) |
+
+Điểm "lỗ hổng" (mở rộng ranh giới tin cậy có chủ đích, chỉ bật khi bạn muốn AI điều khiển app):
+  (1) perm_bridge_deep = true  -> document-start script + J2MEPort được tiêm vào MỌI iframe,
+      kể cả iframe Perchance editor (https://<hash>.perchance.org) nơi AI đang chạy.
+  (2) perm_persistent_unlock = true -> consumeAutoReplyTurn() KHÔNG tự khóa sau 1 lượt,
+      [APP_RESULT] được gửi về ô chat mãi mãi; mọi <app_cmd>/<j2me_cmd> trong câu trả lời AI đều chạy.
+  (3) perm_bridge_legacy + perm_bridge_html + perm_virtual_api = true -> đủ 3 đường dự phòng
+      y hệt bản 1.9.2 nếu WebView cũ / J2MEPort bị chặn.
+Tắt các công tắc này trong Cài đặt để trở về chế độ an toàn mặc định.
+
+CÁCH CẬP NHẬT SAU NÀY:
+- Chỉ sửa đúng khối SEARCH/REPLACE tương ứng; giữ nguyên dòng FILE của từng khối.
+- Tăng version ở dòng đầu và ghi chú trong mục 9 (Changelog).
+- Không đổi tên khóa SharedPreferences đã có (nanoshell_browser), chỉ bổ sung khóa mới.
+
+
+=== FILE: app/src/main/java/com/example/core/BridgeModels.kt ===
+<<<<<<< SEARCH
+data class BridgePermissions(
+    val allowAutoCommands: Boolean = true,
+    val allowAutoReplyToPerchance: Boolean = false,
+    val oneShotAutoReplyOnly: Boolean = true,
+    val autoReplyQuota: Int = 0,
+    val autoLockPlaygroundDuringWork: Boolean = true,
+    val allowTerminalExec: Boolean = true,
+    val allowAllDomains: Boolean = false,
+    val enableWebMessageBridge: Boolean = true,
+    val enableLegacyBridge: Boolean = true
+)
+=======
+data class BridgePermissions(
+    val allowAutoCommands: Boolean = true,
+    val allowAutoReplyToPerchance: Boolean = false,
+    val oneShotAutoReplyOnly: Boolean = true,
+    val autoReplyQuota: Int = 0,
+    val autoLockPlaygroundDuringWork: Boolean = true,
+    val allowTerminalExec: Boolean = true,
+    val allowAllDomains: Boolean = false,
+    val enableWebMessageBridge: Boolean = true,
+    val enableLegacyBridge: Boolean = true,
+    // --- Bổ sung 1.4.0: tiêm sâu + dự phòng 1.9.2 + mở khóa liên tục ---
+    val deepInjectAllFrames: Boolean = true,
+    val persistentAutoReply: Boolean = false,
+    val allowBridgeHtmlRelay: Boolean = true,
+    val allowVirtualApi: Boolean = true,
+    val allowLegacyJsAlias: Boolean = true
+)
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/BridgeModels.kt ===
+<<<<<<< SEARCH
+    fun buildSamplePrompt(): String = """
+Bạn đang kết nối với ứng dụng Android **NanoShell** qua cầu nối hai chiều.
+
+Cách 1 (nếu có quyền chạy JS): gọi trực tiếp `await window.J2MEBridge.*` (đã tiêm sẵn vào tab/iframe được phép):
+- Kiểm tra kênh đang chạy: `window.J2MEBridge.isAvailable()` và `window.J2MEBridge.mode()` (`"j2meport"`, `"legacy"`, `"hybrid"`).
+- Gọi lệnh: `await window.J2MEBridge.call("TEN_LENH", { ... })`
+- Nhận sự kiện ngược từ app: `window.addEventListener("app-bridge-event", fn)`
+
+Cách 2 (nếu chỉ trả lời văn bản như AI chat): kèm 1 thẻ `<j2me_cmd>{"cmd":"TEN_LENH","args":{...}}</j2me_cmd>` hoặc `<app_cmd>{"cmd":"TEN_LENH","args":{...}}</app_cmd>`.
+Ứng dụng sẽ thực thi và trả kết quả về dạng `[APP_RESULT]`.
+=======
+    fun buildSamplePrompt(): String = """
+Bạn đang kết nối với ứng dụng Android **NanoShell** qua cầu nối hai chiều (J2MEPort + Legacy).
+
+Cách 1 (nếu có quyền chạy JS): gọi trực tiếp `await window.J2MEBridge.*` (hoặc `window.J2MEStudio.*` tương thích 1.9.2), đã được tiêm sẵn ở document-start vào mọi tab/iframe được phép:
+- Kiểm tra kênh đang chạy: `window.J2MEBridge.isAvailable()` và `window.J2MEBridge.mode()` (`"j2meport"`, `"legacy"`, `"hybrid"`).
+- Gọi lệnh: `await window.J2MEBridge.call("TEN_LENH", { ... })`
+- Nhận sự kiện ngược từ app: `window.addEventListener("app-bridge-event", fn)`
+
+Cách 2 (nếu chỉ trả lời văn bản như AI chat): xuát ĐÚNG 1 thẻ `<app_cmd>{"cmd":"TEN_LENH","args":{...}}</app_cmd>` hoặc `<j2me_cmd>{"cmd":"TEN_LENH","args":{...}}</j2me_cmd>`.
+Ứng dụng sẽ thực thi và tự gửi kết quả về ô chat dạng `[APP_RESULT [...] ]` (không cần mở khóa từng lượt nếu bật "Mở khóa liên tục").
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/BrowserFeatures.kt ===
+<<<<<<< SEARCH
+    private val keyUseWebMessageBridge = "enable_web_message_bridge"
+    private val keyUseLegacyBridge = "enable_legacy_bridge"
+=======
+    private val keyUseWebMessageBridge = "enable_web_message_bridge"
+    private val keyUseLegacyBridge = "enable_legacy_bridge"
+    private val keyDeepInject = "enable_deep_inject"
+    private val keyPersistentAutoReply = "enable_persistent_auto_reply"
+    private val keyBridgeHtmlRelay = "enable_bridge_html_relay"
+    private val keyVirtualApi = "enable_virtual_api"
+    private val keyLegacyJsAlias = "enable_legacy_js_alias"
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/BrowserFeatures.kt ===
+<<<<<<< SEARCH
+    fun isLegacyBridgeEnabled(): Boolean = prefs.getBoolean(keyUseLegacyBridge, true)
+
+    fun setLegacyBridgeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(keyUseLegacyBridge, enabled).apply()
+    }
+=======
+    fun isLegacyBridgeEnabled(): Boolean = prefs.getBoolean(keyUseLegacyBridge, true)
+
+    fun setLegacyBridgeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(keyUseLegacyBridge, enabled).apply()
+    }
+
+    fun isDeepInjectEnabled(): Boolean = prefs.getBoolean(keyDeepInject, true)
+    fun setDeepInjectEnabled(enabled: Boolean) = prefs.edit().putBoolean(keyDeepInject, enabled).apply()
+
+    fun isPersistentAutoReplyEnabled(): Boolean = prefs.getBoolean(keyPersistentAutoReply, false)
+    fun setPersistentAutoReplyEnabled(enabled: Boolean) =
+        prefs.edit().putBoolean(keyPersistentAutoReply, enabled).apply()
+
+    fun isBridgeHtmlRelayEnabled(): Boolean = prefs.getBoolean(keyBridgeHtmlRelay, true)
+    fun setBridgeHtmlRelayEnabled(enabled: Boolean) = prefs.edit().putBoolean(keyBridgeHtmlRelay, enabled).apply()
+
+    fun isVirtualApiEnabled(): Boolean = prefs.getBoolean(keyVirtualApi, true)
+    fun setVirtualApiEnabled(enabled: Boolean) = prefs.edit().putBoolean(keyVirtualApi, enabled).apply()
+
+    fun isLegacyJsAliasEnabled(): Boolean = prefs.getBoolean(keyLegacyJsAlias, true)
+    fun setLegacyJsAliasEnabled(enabled: Boolean) = prefs.edit().putBoolean(keyLegacyJsAlias, enabled).apply()
+
+    /** Rules dùng cho document-start script: "*" khi bật tiêm sâu (y hệt 1.9.2). */
+    fun buildInjectionOriginRules(): Set<String> =
+        if (isDeepInjectEnabled() || isAllowAllDomains()) setOf("*") else buildAllowedOriginRules()
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/BrowserFeatures.kt ===
+<<<<<<< SEARCH
+    fun buildAllowedOriginRules(): Set<String> {
+        if (isAllowAllDomains()) return setOf("*")
+        val rules = linkedSetOf<String>()
+        getAllowedDomains().forEach { domain ->
+            val d = domain.trim().lowercase()
+            if (d.isEmpty()) return@forEach
+            if (d == "localhost" || d == "127.0.0.1") {
+                // androidx.webkit không chấp nhận wildcard port (":*") trong allowedOriginRules
+                rules.add("http://$d")
+                rules.add("https://$d")
+            } else {
+                rules.add("https://$d")
+                rules.add("https://*.$d")
+            }
+        }
+        return rules
+    }
+=======
+    fun buildAllowedOriginRules(): Set<String> {
+        if (isAllowAllDomains() || isDeepInjectEnabled()) return setOf("*")
+        val rules = linkedSetOf<String>()
+        getAllowedDomains().forEach { domain ->
+            val d = domain.trim().lowercase()
+            if (d.isEmpty()) return@forEach
+            if (d == "localhost" || d == "127.0.0.1") {
+                // androidx.webkit KHÔNG chấp nhận wildcard port (":*") trong allowedOriginRules
+                rules.add("http://$d")
+                rules.add("https://$d")
+            } else {
+                rules.add("https://$d")
+                rules.add("https://*.$d")
+            }
+        }
+        rules.add("https://$virtualHost")
+        return rules
+    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/BrowserFeatures.kt ===
+<<<<<<< SEARCH
+            path == "/sdk.js" -> {
+                WebResourceResponse(
+                    "application/javascript",
+                    "UTF-8",
+                    200,
+                    "OK",
+                    buildCorsHeaders(request),
+                    ByteArrayInputStream(bridgeSdkScript.toByteArray(Charsets.UTF_8))
+                )
+            }
+=======
+            path == "/sdk.js" -> {
+                WebResourceResponse(
+                    "application/javascript",
+                    "UTF-8",
+                    200,
+                    "OK",
+                    buildCorsHeaders(request),
+                    ByteArrayInputStream(bridgeSdkScript.toByteArray(Charsets.UTF_8))
+                )
+            }
+            path == "/bridge.html" -> {
+                // Relay kiểu 1.9.2: iframe ảo nhận postMessage -> J2MEStudio.call -> trả j2meResId
+                if (!isBridgeHtmlRelayEnabled() || !isLegacyBridgeEnabled()) {
+                    return jsonResponse(
+                        403,
+                        JSONObject().put("ok", false).put("error", "BRIDGE_HTML_DISABLED")
+                    )
+                }
+                val html = """<!doctype html><html><body><script>
+(function(){
+  window.addEventListener('message', function(ev){
+    var d = ev.data;
+    if (!d || d.j2meReqId === undefined || ev.source !== window.parent) return;
+    var req = d.request || d;
+    var cmd = String(req.cmd || req.path || '');
+    var payload = JSON.stringify(req.args || req.body || {});
+    function reply(obj){
+      try { ev.source.postMessage({j2meResId: d.j2meReqId, ok: !!obj.ok, data: obj}, ev.origin); } catch(_){}
+    }
+    try {
+      var raw = (window.J2MEStudio && window.J2MEStudio.call)
+        ? window.J2MEStudio.call(cmd, payload)
+        : (window.AppStudio && window.AppStudio.call)
+        ? window.AppStudio.call(cmd, payload) : null;
+      if (raw === null) throw new Error('NO_LEGACY_BRIDGE');
+      reply(typeof raw === 'string' ? JSON.parse(raw) : raw);
+    } catch (e) { reply({ok:false, error:String(e)}); }
+  });
+  try { window.parent.postMessage({j2meBridgeHtmlReady:true}, '*'); } catch(_){}
+})();
+</script></body></html>"""
+                WebResourceResponse(
+                    "text/html",
+                    "UTF-8",
+                    200,
+                    "OK",
+                    buildCorsHeaders(request, mapOf("Cache-Control" to "no-store")),
+                    ByteArrayInputStream(html.toByteArray(Charsets.UTF_8))
+                )
+            }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/BrowserFeatures.kt ===
+<<<<<<< SEARCH
+            path.startsWith("/api/") -> {
+                if (!isLegacyBridgeEnabled()) {
+                    return jsonResponse(
+                        403,
+                        JSONObject().put("ok", false).put("error", "LEGACY_BRIDGE_DISABLED")
+                    )
+                }
+=======
+            path.startsWith("/api/") -> {
+                if (!isLegacyBridgeEnabled() || !isVirtualApiEnabled()) {
+                    return jsonResponse(
+                        403,
+                        JSONObject().put("ok", false).put("error", "LEGACY_OR_VIRTUAL_API_DISABLED")
+                    )
+                }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/BrowserFeatures.kt ===
+<<<<<<< SEARCH
+        when {
+            isAllowAllDomains() -> {
+                headers["Access-Control-Allow-Origin"] = if (!origin.isNullOrEmpty()) origin else "*"
+                headers["Vary"] = "Origin"
+            }
+            !origin.isNullOrEmpty() && isUrlAllowed(origin) -> {
+                headers["Access-Control-Allow-Origin"] = origin
+                headers["Vary"] = "Origin"
+            }
+        }
+=======
+        when {
+            isAllowAllDomains() || isDeepInjectEnabled() -> {
+                // Phản chiếu origin thay vì '*' cứng (đúng khuyến nghị siết CORS của bản 1.9.2)
+                headers["Access-Control-Allow-Origin"] = if (!origin.isNullOrEmpty()) origin else "*"
+                headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                headers["Access-Control-Allow-Headers"] = "Content-Type, X-Requested-With"
+                headers["Vary"] = "Origin"
+            }
+            !origin.isNullOrEmpty() && isUrlAllowed(origin) -> {
+                headers["Access-Control-Allow-Origin"] = origin
+                headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+                headers["Access-Control-Allow-Headers"] = "Content-Type, X-Requested-With"
+                headers["Vary"] = "Origin"
+            }
+        }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/assets/bridge_sdk.js ===
+<<<<<<< SEARCH
+  function safeCall(cmd, args) {
+    if (hasPort()) {
+      return portCall(cmd, args || {});
+    }
+    return new Promise(function (resolve) {
+      try {
+        if (!hasLegacy()) {
+          resolve({ ok: false, error: "Cầu nối chưa được bật hoặc chưa sẵn sàng." });
+          return;
+        }
+        var payload = JSON.stringify(args || {});
+        var raw = window.AppStudio.call(String(cmd), payload);
+        try {
+          resolve(JSON.parse(raw));
+        } catch (_) {
+          resolve({ ok: true, raw: raw });
+        }
+      } catch (err) {
+        resolve({ ok: false, error: String(err) });
+      }
+    });
+  }
+=======
+  var bridgeHtmlIframe = null;
+  var bridgeHtmlPending = {};
+  var bridgeHtmlSeq = 1;
+
+  // Đường dự phòng thứ 3 (y hệt /bridge.html trong 1.9.2), dùng khi không có
+  // J2MEPort lẫn AppStudio (ví dụ page bị chặn addJavascriptInterface).
+  function bridgeHtmlCall(cmd, args) {
+    return new Promise(function (resolve) {
+      try {
+        if (!bridgeHtmlIframe) {
+          var fr = document.createElement('iframe');
+          fr.style.display = 'none';
+          fr.src = 'https://app-shell.local/bridge.html';
+          (document.documentElement || document.body).appendChild(fr);
+          bridgeHtmlIframe = fr;
+          window.addEventListener('message', function (ev) {
+            var d = ev.data;
+            if (!d || d.j2meResId === undefined) return;
+            if (bridgeHtmlIframe && ev.source !== bridgeHtmlIframe.contentWindow) return;
+            var entry = bridgeHtmlPending[d.j2meResId];
+            if (!entry) return;
+            clearTimeout(entry.timer);
+            delete bridgeHtmlPending[d.j2meResId];
+            resolve(d.data && typeof d.data === 'object' ? d.data : { ok: !!d.ok, data: d.data });
+          });
+        }
+        var id = bridgeHtmlSeq++;
+        var timer = setTimeout(function () {
+          if (bridgeHtmlPending[id]) {
+            delete bridgeHtmlPending[id];
+            resolve({ ok: false, error: 'BRIDGE_HTML_TIMEOUT' });
+          }
+        }, 20000);
+        bridgeHtmlPending[id] = { resolve: resolve, timer: timer };
+        bridgeHtmlIframe.contentWindow.postMessage(
+          { j2meReqId: id, request: { cmd: String(cmd), args: args || {} } },
+          'https://app-shell.local'
+        );
+      } catch (err) {
+        resolve({ ok: false, error: String(err) });
+      }
+    });
+  }
+
+  function legacyOrHtmlCall(cmd, args) {
+    return new Promise(function (resolve) {
+      try {
+        if (!hasLegacy()) {
+          resolve(bridgeHtmlCall(cmd, args || {}));
+          return;
+        }
+        var payload = JSON.stringify(args || {});
+        var raw = window.AppStudio.call(String(cmd), payload);
+        try { resolve(JSON.parse(raw)); }
+        catch (_) { resolve({ ok: true, raw: raw }); }
+      } catch (err) {
+        resolve(bridgeHtmlCall(cmd, args || {}));
+      }
+    });
+  }
+
+  function safeCall(cmd, args) {
+    if (hasPort()) {
+      return portCall(cmd, args || {});
+    }
+    return legacyOrHtmlCall(cmd, args || {});
+  }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/assets/bridge_sdk.js ===
+<<<<<<< SEARCH
+      var timer = setTimeout(function () {
+        if (pendingReqs[id]) {
+          delete pendingReqs[id];
+          resolve({ ok: false, error: "TIMEOUT" });
+        }
+      }, 30000);
+      pendingReqs[id] = { resolve: resolve, timer: timer };
+      try {
+        window.J2MEPort.postMessage(JSON.stringify({
+          type: "req",
+          id: id,
+          path: String(cmd),
+          body: args || {}
+        }));
+      } catch (err) {
+        clearTimeout(timer);
+        delete pendingReqs[id];
+        resolve({ ok: false, error: String(err) });
+      }
+=======
+      var timer = setTimeout(function () {
+        if (pendingReqs[id]) {
+          delete pendingReqs[id];
+          // J2MEPort timeout -> tự rơi xuống Legacy / bridge.html
+          legacyOrHtmlCall(cmd, args || {}).then(resolve);
+        }
+      }, 12000);
+      pendingReqs[id] = { resolve: resolve, timer: timer };
+      try {
+        window.J2MEPort.postMessage(JSON.stringify({
+          type: "req",
+          id: id,
+          path: String(cmd),
+          body: args || {}
+        }));
+      } catch (err) {
+        clearTimeout(timer);
+        delete pendingReqs[id];
+        legacyOrHtmlCall(cmd, args || {}).then(resolve);
+      }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/assets/bridge_sdk.js ===
+<<<<<<< SEARCH
+  var AppBridge = {
+    version: "1.3.0",
+    isAvailable: function () { return hasPort() || hasLegacy(); },
+=======
+  var AppBridge = {
+    version: "1.4.0",
+    isAvailable: function () { return hasPort() || hasLegacy(); },
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/NanoShellViewModel.kt ===
+<<<<<<< SEARCH
+    private val _permissions = MutableStateFlow(
+        BridgePermissions(
+            allowAllDomains = browserFeatures.isAllowAllDomains(),
+            enableWebMessageBridge = browserFeatures.isWebMessageBridgeEnabled(),
+            enableLegacyBridge = browserFeatures.isLegacyBridgeEnabled()
+        )
+    )
+=======
+    private val _permissions = MutableStateFlow(
+        BridgePermissions(
+            allowAllDomains = browserFeatures.isAllowAllDomains(),
+            enableWebMessageBridge = browserFeatures.isWebMessageBridgeEnabled(),
+            enableLegacyBridge = browserFeatures.isLegacyBridgeEnabled(),
+            deepInjectAllFrames = browserFeatures.isDeepInjectEnabled(),
+            persistentAutoReply = browserFeatures.isPersistentAutoReplyEnabled(),
+            allowBridgeHtmlRelay = browserFeatures.isBridgeHtmlRelayEnabled(),
+            allowVirtualApi = browserFeatures.isVirtualApiEnabled(),
+            allowLegacyJsAlias = browserFeatures.isLegacyJsAliasEnabled()
+        )
+    )
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/NanoShellViewModel.kt ===
+<<<<<<< SEARCH
+    // Bridge security & one-shot lock
+    fun armSingleTurn(showToast: Boolean = true) {
+        _permissions.update {
+            it.copy(
+                allowAutoCommands = true,
+                allowAutoReplyToPerchance = true,
+                oneShotAutoReplyOnly = true,
+                autoReplyQuota = 1
+            )
+        }
+        pushPermissionsToFrames()
+        logs.app("Security", "Đã mở khóa tự trả lời AI cho 1 lượt duy nhất.", LogLevel.WARN)
+        if (showToast) toast("Đã mở khóa 1 lượt [APP_RESULT]")
+    }
+=======
+    // Bridge security & one-shot lock (1.4.0: tôn trọng chế độ mở khóa liên tục)
+    fun armSingleTurn(showToast: Boolean = true) {
+        val persistent = _permissions.value.persistentAutoReply
+        _permissions.update {
+            it.copy(
+                allowAutoCommands = true,
+                allowAutoReplyToPerchance = true,
+                oneShotAutoReplyOnly = !persistent,
+                autoReplyQuota = if (persistent) Int.MAX_VALUE else 1
+            )
+        }
+        pushPermissionsToFrames()
+        if (persistent) {
+            logs.app("Security", "Mở khóa LIÊN TỤC [APP_RESULT] (perm_persistent_unlock).", LogLevel.WARN)
+            if (showToast) toast("Đã mở khóa liên tục [APP_RESULT]")
+        } else {
+            logs.app("Security", "Đã mở khóa tự trả lời AI cho 1 lượt duy nhất.", LogLevel.WARN)
+            if (showToast) toast("Đã mở khóa 1 lượt [APP_RESULT]")
+        }
+    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/NanoShellViewModel.kt ===
+<<<<<<< SEARCH
+    fun consumeAutoReplyTurn(): Boolean {
+        val p = _permissions.value
+        if (!p.allowAutoReplyToPerchance) return false
+        if (!p.oneShotAutoReplyOnly) return true
+        if (p.autoReplyQuota <= 0) return false
+        val next = p.autoReplyQuota - 1
+        _permissions.update {
+            it.copy(
+                autoReplyQuota = next,
+                allowAutoReplyToPerchance = if (next <= 0) false else it.allowAutoReplyToPerchance
+            )
+        }
+        pushPermissionsToFrames()
+        logs.app("Security", "Đã dùng 1 lượt [APP_RESULT] -> tự khóa lại.", LogLevel.OK)
+        return true
+    }
+=======
+    fun consumeAutoReplyTurn(): Boolean {
+        val p = _permissions.value
+        if (!p.allowAutoReplyToPerchance) return false
+        // Lỗ hổng có chủ đích: khi bật perm_persistent_unlock, KHÔNG tiêu lượt, KHÔNG tự khóa.
+        if (p.persistentAutoReply || !p.oneShotAutoReplyOnly) return true
+        if (p.autoReplyQuota <= 0) return false
+        val next = p.autoReplyQuota - 1
+        _permissions.update {
+            it.copy(
+                autoReplyQuota = next,
+                allowAutoReplyToPerchance = if (next <= 0) false else it.allowAutoReplyToPerchance
+            )
+        }
+        pushPermissionsToFrames()
+        logs.app("Security", "Đã dùng 1 lượt [APP_RESULT] -> tự khóa lại.", LogLevel.OK)
+        return true
+    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/NanoShellViewModel.kt ===
+<<<<<<< SEARCH
+            .put("enableWebMessageBridge", p.enableWebMessageBridge)
+            .put("enableLegacyBridge", p.enableLegacyBridge)
+    }
+=======
+            .put("enableWebMessageBridge", p.enableWebMessageBridge)
+            .put("enableLegacyBridge", p.enableLegacyBridge)
+            .put("deepInjectAllFrames", p.deepInjectAllFrames)
+            .put("persistentAutoReply", p.persistentAutoReply)
+            .put("allowBridgeHtmlRelay", p.allowBridgeHtmlRelay)
+            .put("allowVirtualApi", p.allowVirtualApi)
+            .put("allowLegacyJsAlias", p.allowLegacyJsAlias)
+    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/core/NanoShellViewModel.kt ===
+<<<<<<< SEARCH
+    fun runBridgeConnectionTest() {
+        val probeId = "probe_${System.currentTimeMillis()}"
+        _bridgeTestResult.value = "Đang gửi kiểm tra hai chiều tới tab AI hiện tại..."
+        logs.app("BridgeTest", "Bắt đầu test kết nối tab=${_activeAiTabId.value} id=$probeId")
+        emitBridgeEvent(
+            name = "app-bridge-probe",
+            detail = JSONObject()
+                .put("probeId", probeId)
+                .put("sentAt", System.currentTimeMillis()),
+            tabId = _activeAiTabId.value
+        )
+        toast("Đã gửi tín hiệu test cầu nối...")
+    }
+=======
+    fun runBridgeConnectionTest() {
+        val probeId = "probe_${System.currentTimeMillis()}"
+        _bridgeTestResult.value = "Đang gửi kiểm tra hai chiều tới main + mọi iframe..."
+        logs.app("BridgeTest", "Bắt đầu test kết nối (all frames) id=$probeId")
+        // tabId = null -> gửi tới main VÀ mọi frame đã đăng ký proxy/legacy
+        emitBridgeEvent(
+            name = "app-bridge-probe",
+            detail = JSONObject()
+                .put("probeId", probeId)
+                .put("sentAt", System.currentTimeMillis()),
+            tabId = null
+        )
+        toast("Đã gửi tín hiệu test cầu nối...")
+    }
+
+    fun setDeepInjectAllFrames(enabled: Boolean) {
+        browserFeatures.setDeepInjectEnabled(enabled)
+        _permissions.update { it.copy(deepInjectAllFrames = enabled) }
+        _bridgeConfigVersion.update { it + 1 }
+        logs.app("Bridge", "Tiêm sâu mọi iframe (document-start '*'): ${if (enabled) "BẬT" else "TẮT"}", LogLevel.OK)
+    }
+
+    fun setPersistentAutoReply(enabled: Boolean) {
+        browserFeatures.setPersistentAutoReplyEnabled(enabled)
+        _permissions.update {
+            it.copy(
+                persistentAutoReply = enabled,
+                oneShotAutoReplyOnly = !enabled,
+                allowAutoReplyToPerchance = enabled || it.allowAutoReplyToPerchance,
+                autoReplyQuota = if (enabled) Int.MAX_VALUE else 0
+            )
+        }
+        pushPermissionsToFrames()
+        logs.app("Security", "Mở khóa liên tục [APP_RESULT]: ${if (enabled) "BẬT" else "TẮT"}", LogLevel.WARN)
+    }
+
+    fun setBridgeHtmlRelay(enabled: Boolean) {
+        browserFeatures.setBridgeHtmlRelayEnabled(enabled)
+        _permissions.update { it.copy(allowBridgeHtmlRelay = enabled) }
+        _bridgeConfigVersion.update { it + 1 }
+    }
+
+    fun setVirtualApi(enabled: Boolean) {
+        browserFeatures.setVirtualApiEnabled(enabled)
+        _permissions.update { it.copy(allowVirtualApi = enabled) }
+        _bridgeConfigVersion.update { it + 1 }
+    }
+
+    fun setLegacyJsAlias(enabled: Boolean) {
+        browserFeatures.setLegacyJsAliasEnabled(enabled)
+        _permissions.update { it.copy(allowLegacyJsAlias = enabled) }
+        _bridgeConfigVersion.update { it + 1 }
+    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/ui/screens/AiBrowserScreen.kt ===
+<<<<<<< SEARCH
+        if (wv != null) {
+            runCatching { wv.removeJavascriptInterface("AppStudio") }
+        }
+    }
+=======
+        if (wv != null) {
+            runCatching { wv.removeJavascriptInterface("AppStudio") }
+            runCatching { wv.removeJavascriptInterface("J2MEStudio") }
+        }
+    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/ui/screens/AiBrowserScreen.kt ===
+<<<<<<< SEARCH
+        val originRules = vm.browserFeatures.buildAllowedOriginRules()
+        val sdkScript = vm.browserFeatures.bridgeSdkScript
+
+        if (effectiveLegacy) {
+            wv.addJavascriptInterface(vm.studioBridge, "AppStudio")
+        }
+=======
+        val originRules = vm.browserFeatures.buildAllowedOriginRules()
+        val injectionRules = vm.browserFeatures.buildInjectionOriginRules()
+        val sdkScript = vm.browserFeatures.bridgeSdkScript
+        val deepInject = currentPerms.deepInjectAllFrames
+
+        // 1.9.2: MIXED_CONTENT_ALWAYS_ALLOW khi bật tiêm sâu để nạp mọi assets/iframe
+        wv.settings.mixedContentMode = if (deepInject) {
+            WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        } else {
+            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        }
+
+        if (effectiveLegacy) {
+            wv.addJavascriptInterface(vm.studioBridge, "AppStudio")
+            if (currentPerms.allowLegacyJsAlias) {
+                wv.addJavascriptInterface(vm.studioBridge, "J2MEStudio")
+            }
+        }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/ui/screens/AiBrowserScreen.kt ===
+<<<<<<< SEARCH
+            val listener = WebViewCompat.WebMessageListener { view, message, sourceOrigin, isMainFrame, replyProxy ->
+                val originStr = sourceOrigin.toString()
+                if (!vm.browserFeatures.isAllowAllDomains() && !vm.browserFeatures.isUrlAllowed(originStr)) {
+                    vm.logs.app("Bridge", "Chặn J2MEPort từ origin không hợp lệ: $originStr", LogLevel.WARN)
+                    return@WebMessageListener
+                }
+=======
+            val listener = WebViewCompat.WebMessageListener { view, message, sourceOrigin, isMainFrame, replyProxy ->
+                val originStr = sourceOrigin.toString()
+                if (!vm.browserFeatures.isAllowAllDomains() && !currentPerms.deepInjectAllFrames &&
+                    !vm.browserFeatures.isUrlAllowed(originStr)
+                ) {
+                    vm.logs.app("Bridge", "Chặn J2MEPort từ origin không hợp lệ: $originStr", LogLevel.WARN)
+                    return@WebMessageListener
+                }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/ui/screens/AiBrowserScreen.kt ===
+<<<<<<< SEARCH
+            runCatching {
+                WebViewCompat.addWebMessageListener(wv, "J2MEPort", originRules, listener)
+                vm.logs.app("Bridge", "Đã gắn J2MEPort tab=$tabId rules=${originRules.joinToString(",")}", LogLevel.OK)
+            }.onFailure { err ->
+                vm.logs.app("Bridge", "Không gắn được J2MEPort: ${err.message}", LogLevel.ERROR)
+            }
+        }
+
+        if ((effectiveOfficial || effectiveLegacy) && supportsDocStart && sdkScript.isNotEmpty()) {
+            runCatching {
+                val handler = WebViewCompat.addDocumentStartJavaScript(wv, sdkScript, originRules)
+                scriptHandlers[tabId] = handler
+                vm.logs.app("Bridge", "Đã gắn document-start script tab=$tabId", LogLevel.OK)
+            }.onFailure { err ->
+                vm.logs.app("Bridge", "Không gắn được document-start script: ${err.message}", LogLevel.ERROR)
+            }
+        }
+=======
+            runCatching {
+                WebViewCompat.addWebMessageListener(wv, "J2MEPort", injectionRules, listener)
+                vm.logs.app("Bridge", "Đã gắn J2MEPort tab=$tabId rules=${injectionRules.joinToString(",")}", LogLevel.OK)
+            }.onFailure { err ->
+                vm.logs.app("Bridge", "Không gắn được J2MEPort: ${err.message}", LogLevel.ERROR)
+            }
+        }
+
+        if ((effectiveOfficial || effectiveLegacy) && supportsDocStart && sdkScript.isNotEmpty()) {
+            runCatching {
+                val handler = WebViewCompat.addDocumentStartJavaScript(wv, sdkScript, injectionRules)
+                scriptHandlers[tabId] = handler
+                vm.logs.app("Bridge", "Đã gắn document-start script tab=$tabId rules=${injectionRules.joinToString(",")}", LogLevel.OK)
+            }.onFailure { err ->
+                vm.logs.app("Bridge", "Không gắn được document-start script: ${err.message}", LogLevel.ERROR)
+            }
+        }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/ui/screens/AiBrowserScreen.kt ===
+<<<<<<< SEARCH
+                if (ev.name == "app-bridge-probe") {
+                    val proxyCount = eventProxies[targetId]?.size ?: 0
+                    if (effectiveOfficial && hasProxies) {
+                        val packet = JSONObject()
+                            .put("type", "event")
+                            .put("name", ev.name)
+                            .put("detail", runCatching { JSONObject(ev.detailJson) }.getOrElse { JSONObject() })
+                            .toString()
+                        postToTabProxies(targetId, packet)
+                    }
+                    if (!effectiveOfficial || !hasProxies || effectiveLegacy) {
+                        val probeJs = "(function(){try{if(window.__runBridgeProbe){return JSON.stringify(window.__runBridgeProbe(${ev.detailJson}));}return JSON.stringify({hasPort:!!window.J2MEPort,hasLegacy:!!window.AppStudio,hasBridge:!!window.J2MEBridge,origin:location.origin,isTop:window===window.top,mode:'no_sdk'});}catch(e){return JSON.stringify({error:String(e)});}})();"
+                        wv.evaluateJavascript(probeJs) { raw ->
+                            val decoded = runCatching {
+                                if (raw == null || raw == "null") null
+                                else {
+                                    val unquoted = org.json.JSONTokener(raw).nextValue().toString()
+                                    JSONObject(unquoted)
+                                }
+                            }.getOrNull()
+                            if (decoded == null) {
+                                vm.reportBridgeTestResult(
+                                    "Chưa nhận được phản hồi từ tab $targetId (proxy=$proxyCount)",
+                                    LogLevel.WARN
+                                )
+                            } else {
+                                val mode = decoded.optString("mode", "unknown")
+                                val hasBridge = decoded.optBoolean("hasBridge", false)
+                                val hasPort = decoded.optBoolean("hasPort", false)
+                                val hasLegacy = decoded.optBoolean("hasLegacy", false)
+                                val hasInput = decoded.optBoolean("hasChatInput", false)
+                                val pOrigin = decoded.optString("origin", "")
+                                val level = if (hasBridge || hasPort || hasLegacy) LogLevel.OK else LogLevel.ERROR
+                                vm.reportBridgeTestResult(
+                                    "Main frame | proxy=$proxyCount | mode=$mode | port=$hasPort legacy=$hasLegacy sdk=$hasBridge | chatInput=$hasInput | $pOrigin",
+                                    level
+                                )
+                            }
+                        }
+                    }
+                    return@forEach
+                }
+
+=======
+                    if (ev.name == "app-bridge-probe") {
+                        val proxyCount = eventProxies[targetId]?.size ?: 0
+                        // Gửi probe tới TẤT CẢ iframe đã đăng ký (mỗi frame tự trả probe_res)
+                        if (effectiveOfficial && hasProxies) {
+                            val packet = JSONObject()
+                                .put("type", "event")
+                                .put("name", ev.name)
+                                .put("detail", runCatching { JSONObject(ev.detailJson) }.getOrElse { JSONObject() })
+                                .toString()
+                            postToTabProxies(targetId, packet)
+                        }
+                        if (effectiveLegacy && hasProxies) {
+                            dispatchLegacyEventToTab(wv, ev.name, ev.detailJson)
+                        }
+                        if (!effectiveOfficial || !hasProxies || effectiveLegacy) {
+                            val probeJs = "(function(){try{if(window.__runBridgeProbe){return JSON.stringify(window.__runBridgeProbe(${ev.detailJson}));}return JSON.stringify({hasPort:!!window.J2MEPort,hasLegacy:!!(window.AppStudio||window.J2MEStudio),hasBridge:!!window.J2MEBridge,origin:location.origin,isTop:window===window.top,mode:'no_sdk'});}catch(e){return JSON.stringify({error:String(e)});}})();"
+                            wv.evaluateJavascript(probeJs) { raw ->
+                                val decoded = runCatching {
+                                    if (raw == null || raw == "null") null
+                                    else {
+                                        val unquoted = org.json.JSONTokener(raw).nextValue().toString()
+                                        JSONObject(unquoted)
+                                    }
+                                }.getOrNull()
+                                if (decoded == null) {
+                                    vm.reportBridgeTestResult(
+                                        "Chưa nhận được phản hồi từ tab $targetId (proxy=$proxyCount)",
+                                        LogLevel.WARN
+                                    )
+                                } else {
+                                    val mode = decoded.optString("mode", "unknown")
+                                    val hasBridge = decoded.optBoolean("hasBridge", false)
+                                    val hasPort = decoded.optBoolean("hasPort", false)
+                                    val hasLegacy = decoded.optBoolean("hasLegacy", false)
+                                    val hasInput = decoded.optBoolean("hasChatInput", false)
+                                    val pOrigin = decoded.optString("origin", "")
+                                    val level = if (hasBridge || hasPort || hasLegacy) LogLevel.OK else LogLevel.ERROR
+                                    vm.reportBridgeTestResult(
+                                        "Main frame | proxy=$proxyCount | mode=$mode | port=$hasPort legacy=$hasLegacy sdk=$hasBridge | chatInput=$hasInput | $pOrigin",
+                                        level
+                                    )
+                                }
+                            }
+                        }
+                        return@forEach
+                    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/ui/screens/AiBrowserScreen.kt ===
+<<<<<<< SEARCH
+                                    val bridgeActive = curPerms.enableWebMessageBridge || curPerms.enableLegacyBridge
+                                    if (bridgeActive && !frameInjection && vm.browserFeatures.isUrlAllowed(url)) {
+                                        val sdk = vm.browserFeatures.bridgeSdkScript
+                                        if (sdk.isNotEmpty()) {
+                                            view?.evaluateJavascript(sdk, null)
+                                        }
+                                        vm.logs.app("Bridge", "Đã bơm bridge_sdk.js vào ${url?.take(60)}")
+                                    }
+=======
+                                    val bridgeActive = curPerms.enableWebMessageBridge || curPerms.enableLegacyBridge
+                                    val allowedForFallback = curPerms.deepInjectAllFrames || vm.browserFeatures.isUrlAllowed(url)
+                                    if (bridgeActive && !frameInjection && allowedForFallback) {
+                                        val sdk = vm.browserFeatures.bridgeSdkScript
+                                        if (sdk.isNotEmpty()) {
+                                            view?.evaluateJavascript(sdk, null)
+                                        }
+                                        vm.logs.app("Bridge", "Đã bơm bridge_sdk.js vào ${url?.take(60)}")
+                                    }
+                                    // Bơm lại SDK vào mọi iframe cùng nguồn nếu document-start không chạy
+                                    if (bridgeActive && curPerms.deepInjectAllFrames && !frameInjection && sdkScript.isNotEmpty()) {
+                                        view?.evaluateJavascript(
+                                            "(function(){try{var fs=document.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){try{fs[i].contentWindow.eval(${JSONObject.quote(vm.browserFeatures.bridgeSdkScript)});}catch(e){}}}catch(e){}})();",
+                                            null
+                                        )
+                                    }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: app/src/main/java/com/example/ui/screens/SettingsLogsScreen.kt ===
+<<<<<<< SEARCH
+                    PermSwitchRow(
+                        title = "Cầu nối cách cũ (Legacy AppStudio)",
+                        subtitle = "addJavascriptInterface + /api/* + evaluateJavascript • đồng bộ, tương thích ngược bản 1.9.2",
+                        checked = perms.enableLegacyBridge,
+                        tag = "perm_bridge_legacy"
+                    ) { v ->
+                        vm.setLegacyBridgeEnabled(v)
+                        vm.toast("Legacy AppStudio: ${if (v) "BẬT" else "TẮT"} (tab AI sẽ tự tải lại)")
+                    }
+=======
+                    PermSwitchRow(
+                        title = "Cầu nối cách cũ (Legacy AppStudio)",
+                        subtitle = "addJavascriptInterface + /api/* + evaluateJavascript • đồng bộ, tương thích ngược bản 1.9.2",
+                        checked = perms.enableLegacyBridge,
+                        tag = "perm_bridge_legacy"
+                    ) { v ->
+                        vm.setLegacyBridgeEnabled(v)
+                        vm.toast("Legacy AppStudio: ${if (v) "BẬT" else "TẮT"} (tab AI sẽ tự tải lại)")
+                    }
+                    PermSwitchRow(
+                        title = "Tiêm sâu vào MỌI iframe (document-start '*')",
+                        subtitle = "Bơm bridge_sdk.js + gắn J2MEPort vào cả iframe AI khác nguồn (y hệt 1.9.2)",
+                        checked = perms.deepInjectAllFrames,
+                        tag = "perm_bridge_deep"
+                    ) { v ->
+                        vm.setDeepInjectAllFrames(v)
+                        vm.toast("Tiêm sâu: ${if (v) "BẬT" else "TẮT"}")
+                    }
+                    PermSwitchRow(
+                        title = "Mở khóa liên tục [APP_RESULT] (tắt 1 lượt)",
+                        subtitle = "AI gửi <app_cmd> nhiều lượt liên tiếp, không tự khóa sau 1 phản hồi",
+                        checked = perms.persistentAutoReply,
+                        tag = "perm_persistent_unlock"
+                    ) { v ->
+                        vm.setPersistentAutoReply(v)
+                        vm.toast("Mở khóa liên tục: ${if (v) "BẬT" else "TẮT"}")
+                    }
+                    PermSwitchRow(
+                        title = "Relay /bridge.html (dự phòng 1.9.2)",
+                        subtitle = "postMessage -> J2MEStudio.call -> j2meResId khi cả 2 kênh chính bị chặn",
+                        checked = perms.allowBridgeHtmlRelay,
+                        tag = "perm_bridge_html"
+                    ) { v -> vm.setBridgeHtmlRelay(v) }
+                    PermSwitchRow(
+                        title = "API ảo /app-shell.local/api/*",
+                        subtitle = "Đường GET query tương thích StudioBrowserActivity.java:751",
+                        checked = perms.allowVirtualApi,
+                        tag = "perm_virtual_api"
+                    ) { v -> vm.setVirtualApi(v) }
+                    PermSwitchRow(
+                        title = "Alias window.J2MEStudio = AppStudio",
+                        subtitle = "Giữ nguyên tên biến của script/prompt bản 1.9.2",
+                        checked = perms.allowLegacyJsAlias,
+                        tag = "perm_legacy_alias"
+                    ) { v -> vm.setLegacyJsAlias(v) }
+>>>>>>> REPLACE
+=== END FILE ===
+
+=== FILE: README_DELTA.txt ===
+ACTION: INFO
+Bản v1.4.1: tách mỗi cặp SEARCH/REPLACE thành một khối FILE riêng để DroidForge áp dụng đủ 23 khối.
+Dùng file delta nếu repo đã áp lỗi 1 khối FILE/tệp từ v1.4.0.
+=== END FILE ===

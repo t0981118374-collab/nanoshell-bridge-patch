@@ -866,7 +866,7 @@ Cách 2 (nếu chỉ trả lời văn bản như AI chat): xuát ĐÚNG 1 thẻ 
                                         vm.logs.app("Bridge", "Đã bơm bridge_sdk.js vào ${url?.take(60)}")
                                     }
                                     // Bơm lại SDK vào mọi iframe cùng nguồn nếu document-start không chạy
-                                    if (bridgeActive && curPerms.deepInjectAllFrames && !frameInjection && sdkScript.isNotEmpty()) {
+                                    if (bridgeActive && curPerms.deepInjectAllFrames && !frameInjection && vm.browserFeatures.bridgeSdkScript.isNotEmpty()) {
                                         view?.evaluateJavascript(
                                             "(function(){try{var fs=document.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){try{fs[i].contentWindow.eval(${JSONObject.quote(vm.browserFeatures.bridgeSdkScript)});}catch(e){}}}catch(e){}})();",
                                             null
